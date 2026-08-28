@@ -1,0 +1,18 @@
+{
+  "name": "knisti-admin-server",
+  "version": "1.0.0",
+  "description": "سيرفر Express بديل عن Firebase Cloud Functions لدوال الأدمن (تغيير باسورد عضو، بيانات أدمن الكنيسة للصيانة) - عشان نتفادى الحاجة لخطة Blaze/Visa دولية",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "firebase-admin": "^12.6.0",
+    "cors": "^2.8.5"
+  },
+  "private": true
+}
