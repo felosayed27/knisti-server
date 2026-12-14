@@ -1,0 +1,177 @@
+name: Secret scan (gitleaks)
+
+# Two jobs, on purpose:
+#   new-commits   the gate. Scans only the commits this push or pull request
+#                 adds, so a key that is already in the history cannot fail
+#                 every future build.
+#   full-history  an audit. Scans everything, writes the findings into the run
+#                 summary and a downloadable report, and never fails the run.
+#
+# Keys that are already in the repo and are public by design are listed in
+# .gitleaks.toml, each with a note saying why it is not a secret.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+
+jobs:
+  new-commits:
+    name: New commits
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o /tmp/gitleaks.tar.gz "$url"
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Pick the commit range
+        id: range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            base="${PR_BASE}"
+          else
+            base="${PUSH_BEFORE}"
+          fi
+          if [ -z "${base}" ] || [ "${base}" = "${zero}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "No usable base commit (new branch or first push): scanning the tip commit only."
+            echo "log_opts=-1" >> "${GITHUB_OUTPUT}"
+          else
+            echo "log_opts=${base}..HEAD" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Scan the new commits
+        run: |
+          set -euo pipefail
+          range="${{ steps.range.outputs.log_opts }}"
+          echo "Scanning ${range}"
+          config=""
+          if [ -f .gitleaks.toml ]; then config="--config .gitleaks.toml"; fi
+          gitleaks git --no-banner ${config} --redact \
+            --log-opts="${range}" \
+            --report-format json --report-path gitleaks-new.json
+
+      - name: Summarise findings
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f gitleaks-new.json ]; then
+            echo "gitleaks produced no report; see the scan step above." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          count=$(jq 'length' gitleaks-new.json)
+          if [ "${count}" -eq 0 ]; then
+            echo "### Secret scan: no secrets in the new commits" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          {
+            echo "### Secret scan: ${count} finding(s) in the new commits"
+            echo ""
+            echo "Values are redacted here and in the report. Open the file and line in the job log to see the match."
+            echo ""
+            jq -r '.[] | "- `\(.RuleID)` at `\(.File):\(.StartLine)` (commit \(.Commit[0:7]))"' gitleaks-new.json | sort -u
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the report
+        # Report only: a full artifact quota (500 MB on a free account) must not
+        # turn a clean scan red. The findings are in the run summary either way.
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-new-commits
+          path: gitleaks-new.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  full-history:
+    name: Full history (report only)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o /tmp/gitleaks.tar.gz "$url"
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Scan the whole history
+        run: |
+          set -euo pipefail
+          config=""
+          if [ -f .gitleaks.toml ]; then config="--config .gitleaks.toml"; fi
+          set +e
+          gitleaks git --no-banner ${config} --redact \
+            --log-opts="--all" \
+            --report-format json --report-path gitleaks-history.json
+          code=$?
+          set -e
+          if [ "${code}" -gt 1 ]; then
+            echo "gitleaks itself failed (exit ${code}); see the log above." >&2
+            exit "${code}"
+          fi
+          echo "gitleaks exited ${code}; 1 means it found something, which this job reports instead of failing on."
+
+      - name: Summarise findings
+        run: |
+          set -euo pipefail
+          if [ ! -f gitleaks-history.json ]; then
+            echo "gitleaks produced no report; see the scan step above." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          count=$(jq 'length' gitleaks-history.json)
+          if [ "${count}" -eq 0 ]; then
+            echo "### Full history: nothing outside the allowlist in .gitleaks.toml" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          {
+            echo "### Full history: ${count} finding(s)"
+            echo ""
+            echo "Nothing here fails the build. Values are redacted; open the file and line in the job log to see the match."
+            echo ""
+            jq -r '.[] | "- `\(.RuleID)` at `\(.File):\(.StartLine)` (commit \(.Commit[0:7]))"' gitleaks-history.json | sort -u | head -200
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload the report
+        # Report only, never a reason to fail the run.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-full-history
+          path: gitleaks-history.json
+          if-no-files-found: ignore
+          retention-days: 90
